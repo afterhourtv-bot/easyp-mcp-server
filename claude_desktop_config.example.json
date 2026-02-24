@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "easyp": {
+      "command": "node",
+      "args": ["/FULL/PATH/TO/easyp-mcp-server/dist/index.js"],
+      "env": {
+        "EASYP_API_KEY": "ep_live_your_key_here"
+      }
+    }
+  }
+}
