@@ -14,7 +14,7 @@ import { z } from "zod";
 // CONFIG
 // ══════════════════════════════════════════════════════════════════════════════
 
-const VERSION = "1.0.0";
+const VERSION = "1.2.0";
 const API_BASE = "https://dnnojzseweebfyldtxpl.supabase.co/functions/v1/easyp-api";
 const ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImRubm9qenNld2VlYmZ5bGR0eHBsIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NjM2NjYxNzcsImV4cCI6MjA3OTI0MjE3N30.pUrHxHUK_1nt-pRev4_weB-BBe4B1c39DGS2b8bHRrI";
 
@@ -29,7 +29,11 @@ interface ApiResponse {
   error?: string;
 }
 
-async function callEasyPApi(body: Record<string, any>): Promise<ApiResponse> {
+const providerKey=process.env.EASYP_GEMINI_API_KEY?.trim();
+const language=z.enum(["en","es","fr","pt","it","ru","ar","hi","zh","ja","ko"]).optional().describe("Language of the output prompt");
+const purpose=z.string().max(100).optional().describe("Intended use of the prompt");
+const idempotency_key=z.string().regex(/^[A-Za-z0-9._:-]{1,128}$/).optional().describe("Reuse this ID when retrying the same operation within 24 hours.");
+async function callEasyPApi(body: Record<string, any>, retryKey?:string): Promise<ApiResponse> {
   if (!API_KEY) {
     return { error: "EASYP_API_KEY not configured. Get your key at https://easypstudio.ai/pricing" };
   }
@@ -37,10 +41,14 @@ async function callEasyPApi(body: Record<string, any>): Promise<ApiResponse> {
   try {
     const response = await fetch(API_BASE, {
       method: "POST",
+      redirect: "error",
       headers: {
         "Content-Type": "application/json",
         "Authorization": `Bearer ${ANON_KEY}`,
         "x-api-key": API_KEY,
+        "x-easyp-contract":"2.2",
+        ...(retryKey ? {"Idempotency-Key":retryKey} : {}),
+        ...(providerKey && ["optimize","batch","analyze_image"].includes(body.action) ? {"x-easyp-gemini-key":providerKey} : {}),
       },
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(45000),
@@ -48,7 +56,7 @@ async function callEasyPApi(body: Record<string, any>): Promise<ApiResponse> {
 
     const data = await response.json() as ApiResponse;
 
-    if (!response.ok) {
+    if (!response.ok && !(data.status==="failed" && Array.isArray(data.results))) {
       return { error: data.error || `API returned ${response.status}` };
     }
 
@@ -61,9 +69,9 @@ async function callEasyPApi(body: Record<string, any>): Promise<ApiResponse> {
   }
 }
 
-function formatResult(data: ApiResponse): { content: Array<{ type: "text"; text: string }> } {
+function formatResult(data: ApiResponse): { isError?:boolean; content: Array<{ type: "text"; text: string }> } {
   if (data.error) {
-    return { content: [{ type: "text", text: `❌ Error: ${data.error}` }] };
+    return { isError:true, content: [{ type: "text", text: `❌ Error: ${data.error}` }] };
   }
   return { content: [{ type: "text", text: JSON.stringify(data, null, 2) }] };
 }
@@ -84,12 +92,13 @@ server.tool(
   "optimize_prompt",
   "Optimize a creative concept into a production-ready AI prompt for video/image generation platforms like Sora, Runway, Kling, Midjourney, DALL-E and 15+ more. Supports platform-specific optimization, genre styling, Masterpiece Mode for ultra-detailed prompts, and Stealth Mode for content filter navigation.",
   {
+    language, purpose, idempotency_key,
     concept: z.string().describe("The creative idea or concept to optimize into a prompt (e.g. 'A robot walking through Tokyo at sunset')"),
     platform: z.string().optional().describe("Target AI platform: Sora, Runway, Kling, Pika, Luma, Vidu, Hailuo, Wan, PixVerse, Veo, Midjourney, DALL-E, Flux, Stable Diffusion, Ideogram, Leonardo, Firefly, Seedance, MiniMax, Haiper"),
     genre: z.string().optional().describe("Genre/style: Cinematic, Documentary, Anime, Horror, Sci-Fi, Fantasy, Commercial, Music Video, Abstract, Nature, Fashion, Sports"),
     format: z.string().optional().describe("Aspect ratio: 16:9, 9:16, 1:1, 4:3, 21:9, 3:4"),
     mode: z.string().optional().describe("'masterpiece' for ultra-detailed cinematic prompts with lens, film stock, color grading details. Default: 'enhance'"),
-    stealth: z.boolean().optional().describe("Enable Stealth Mode: intelligently rewrites prompts to navigate platform content filters while preserving creative intent"),
+    stealth: z.boolean().optional().describe("Enable Stealth Mode: use original visual descriptions while preserving creative intent"),
     duration: z.string().optional().describe("Video duration hint: 5s, 10s, 15s, 25s"),
     camera: z.string().optional().describe("Camera movement: dolly, pan, tilt, crane, tracking, steadicam, handheld, drone"),
     lighting: z.string().optional().describe("Lighting style: golden hour, neon, volumetric, chiaroscuro, natural, studio"),
@@ -98,6 +107,7 @@ server.tool(
   async (args) => {
     const result = await callEasyPApi({
       action: "optimize",
+      language: args.language, purpose:args.purpose,
       concept: args.concept,
       platform: args.platform,
       genre: args.genre,
@@ -108,7 +118,7 @@ server.tool(
       camera: args.camera,
       lighting: args.lighting,
       mood: args.mood,
-    });
+    },args.idempotency_key);
 
     if (result.prompt && !result.error) {
       const meta = [];
@@ -130,8 +140,9 @@ server.tool(
 // ─────────────────────────────────────────────────────────────────────────────
 server.tool(
   "batch_generate",
-  "Generate optimized prompts for the SAME concept across multiple AI platforms simultaneously. Each platform gets a specifically tailored prompt. Saves credits vs calling optimize_prompt multiple times.",
+  "Generate optimized prompts for the SAME concept across multiple AI platforms simultaneously. Each platform gets a specifically tailored prompt. Bills one credit per successful platform.",
   {
+    language, purpose, idempotency_key,
     concept: z.string().describe("The creative concept to optimize"),
     platforms: z.array(z.string()).describe("Array of target platforms, e.g. ['Sora', 'Runway', 'Kling']"),
     genre: z.string().optional().describe("Genre/style to apply across all platforms"),
@@ -141,12 +152,13 @@ server.tool(
   async (args) => {
     const result = await callEasyPApi({
       action: "batch",
+      language: args.language, purpose:args.purpose,
       concept: args.concept,
       platforms: args.platforms,
       genre: args.genre,
       mode: args.mode,
       stealth: args.stealth,
-    });
+    },args.idempotency_key);
 
     if (result.results && !result.error) {
       const lines: string[] = [];
@@ -165,7 +177,7 @@ server.tool(
         lines.push(`---`);
         lines.push(`Credits used: ${(result.usage as any).credits_used} | Remaining: ${(result.usage as any).credits_remaining}`);
       }
-      return { content: [{ type: "text", text: lines.join("\n") }] };
+      return { ...(result.results.length===0 && result.errors?.length ? {isError:true} : {}), content: [{ type: "text", text: lines.join("\n") }] };
     }
 
     return formatResult(result);
@@ -179,6 +191,7 @@ server.tool(
   "analyze_image",
   "Analyze an image (via base64 data) and generate a detailed prompt that can recreate it on AI platforms. Useful for reverse-engineering visual styles. Costs 2 credits.",
   {
+    language, purpose, idempotency_key,
     concept: z.string().optional().describe("Optional text guidance for the analysis (e.g. 'Focus on the lighting and composition')"),
     image_base64: z.string().describe("Base64-encoded image data"),
     image_mime_type: z.string().optional().describe("Image MIME type: image/jpeg, image/png, image/webp. Default: image/jpeg"),
@@ -186,15 +199,16 @@ server.tool(
   async (args) => {
     const result = await callEasyPApi({
       action: "analyze_image",
+      language: args.language, purpose:args.purpose,
       concept: args.concept || "Analyze this image and generate a detailed prompt to recreate it.",
       imageParts: [{
         mimeType: args.image_mime_type || "image/jpeg",
         data: args.image_base64,
       }],
-    });
+    },args.idempotency_key);
 
     if (result.prompt && !result.error) {
-      return { content: [{ type: "text", text: `${result.prompt}\n\n---\nCredits used: 2 | Remaining: ${result.usage?.credits_remaining || "unknown"}` }] };
+      return { content: [{ type: "text", text: `${result.prompt}\n\n---\nCredits used: 2 | Remaining: ${result.usage?.credits_remaining ?? "unknown"}` }] };
     }
 
     return formatResult(result);
@@ -284,23 +298,8 @@ server.tool(
   "Show all available EasyP API subscription tiers with pricing and capabilities.",
   {},
   async () => {
-    const tiers = [
-      { name: "Starter", price: "$20/mo", byok: "$15/mo", calls: "2,000/month", features: "PRIME optimization, Email support" },
-      { name: "Pro ⭐", price: "$60/mo", byok: "$35/mo", calls: "8,000/month", features: "PRIME optimization, Priority support, MCP integration" },
-      { name: "Business", price: "$120/mo", byok: "$75/mo", calls: "25,000/month", features: "PRIME optimization, Dedicated support, MCP integration, 99.9% SLA" },
-    ];
-
-    const lines: string[] = ["EasyP API Tiers:", ""];
-    for (const tier of tiers) {
-      lines.push(`═══ ${tier.name.toUpperCase()} ═══`);
-      lines.push(`  Price: ${tier.price} (BYOK: ${tier.byok})`);
-      lines.push(`  Calls: ${tier.calls}`);
-      lines.push(`  Features: ${tier.features}`);
-      lines.push("");
-    }
-    lines.push("BYOK = Bring Your Own Key — use your own LLM API key at a reduced rate.");
-    lines.push("Get your key at https://easypstudio.ai/pricing");
-    return { content: [{ type: "text", text: lines.join("\n") }] };
+    const result=await callEasyPApi({action:"tiers"});
+    return formatResult(result);
   }
 );
 

@@ -116,3 +116,10 @@ Get your key at [easypstudio.ai/pricing](https://easypstudio.ai/pricing)
 ## License
 
 MIT — [EasyP Studio](https://easypstudio.ai)
+
+## EasyP business connector 1.1
+Use Node 22 or later. Unzip the EasyP distribution, run npm ci --omit=dev in the extracted folder and configure the client to launch node with the absolute path to dist/index.js. The distribution already includes the compiled server. Set EASYP_API_KEY in your MCP client's private environment. Add EASYP_GEMINI_API_KEY only if your EasyP business plan uses your own Gemini key. Keep both values out of prompts and version control. Start with health_check and check_usage. For optimize_prompt, batch_generate and analyze_image you can specify language and purpose. A photo analysis returns text. A timed-out request may have used credits. Check usage before repeating a paid operation.
+
+## Retrying a paid tool call
+
+Set the optional `idempotency_key` to the same identifier for retries of the same input within 24 hours. A request in progress reports a conflict. Retry after the indicated delay. A completed request replays its response. A fully failed batch sets the MCP error flag. Partial batches list the failed platforms and bill only successful outputs.
